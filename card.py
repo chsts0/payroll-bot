@@ -95,7 +95,8 @@ def render(p: Person, period: str) -> bytes:
     d.rounded_rectangle((x0, y0, x1, y0 + HEADER_H), R, fill=DARK, corners=(True, True, False, False))
 
     total = money(p.payout)
-    points = ", ".join(dict.fromkeys(POINTS[e.point][0] for e in p.entries))
+    codes = list(dict.fromkeys(e.point for e in p.entries))
+    points = ", ".join(POINTS[code][0] for code in codes)
 
     # шапка
     d.text((LEFT, y0 + 62), f"{COMPANY} • {period}", font=F(REG, 26), fill=GRAY, anchor="ls")
@@ -105,6 +106,8 @@ def render(p: Person, period: str) -> bytes:
     while size > 30 and d.textlength(p.name, font=F(BOLD, size)) > RIGHT - LEFT - aw - 50:
         size -= 2
     d.text((LEFT, y0 + 152), p.name, font=F(BOLD, size), fill="white", anchor="ls")
+    if d.textlength(f"{num(p.hours)} ч • {points}", font=F(REG, 30)) > RIGHT - LEFT - aw - 30:
+        points = ", ".join(codes)
     d.text((LEFT, y0 + 215), f"{num(p.hours)} ч • {points}", font=F(REG, 30), fill="#e6e6ea", anchor="ls")
     d.text((RIGHT, y0 + 128), "К ВЫПЛАТЕ", font=F(REG, 24), fill="#e6e6ea", anchor="rs")
     d.text((RIGHT, y0 + 205), total, font=amount_font, fill="white", anchor="rs")
