@@ -4,7 +4,7 @@ import logging
 import os
 import uuid
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, ReplyKeyboardMarkup, Update
+from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, ReplyKeyboardMarkup, Update
 from telegram.error import BadRequest
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
@@ -36,7 +36,7 @@ HELP = (
     "Один человек на нескольких точках — несколько строк, соберу в одну карточку.\n\n"
     "Точки: " + ", ".join(f"{c} ({v[0]})" for c, v in POINTS.items()) + "\n"
     f"Ставка при ручном вводе {RATE} ₽/ч, КПИ {KPI_PERCENT}% от продаж, к выплате округляется вверх до {ROUND_TO}.\n\n"
-    "<b>Рассылка:</b> под карточками будет кнопка «Разослать».\n"
+    "<b>Рассылка:</b> выбери получателей, нажми «Добавить текст» и ответь на запрос бота. Проверь текст и подтверди отправку или отправь без текста.\n"
     "<b>Сотрудники</b> — кнопки внизу: «👥 Сотрудники» (список, удаление) и «➕ Добавить сотрудника».\n"
     "Каждый сотрудник должен один раз написать боту /start, иначе Telegram не даст ему написать."
 )
@@ -57,9 +57,14 @@ STAFF_HINT = "✅ — подключён к рассылке, ⏳ — ещё н�
 CONFETTI = "5046509860389126442"   # эффект сообщения 🎉 (конфетти), работает только в личке
 
 
-async def send_payslip(bot, chat, file_id, per):
+def payslip_caption(per, note=""):
+    title = f"Расчётный лист {COMPANY} за {per}"
+    return f"{title}\n\n{note}" if note else title
+
+
+async def send_payslip(bot, chat, file_id, per, note=""):
     """Шлёт расчётный лист с конфетти. Если эффект не прошёл, шлёт без него."""
-    caption = f"Расчётный лист {COMPANY} за {per}"
+    caption = payslip_caption(per, note)
     try:
         return await bot.send_photo(chat, file_id, caption=caption, message_effect_id=CONFETTI)
     except BadRequest as e:
@@ -256,6 +261,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return await start(update, context)
     text = update.message.text.strip()
+    if await handle_note(update.message, context, text):
+        return
     if text == B_STAFF:
         return await show_staff(update.message)
     if text == B_ADD:
@@ -287,6 +294,102 @@ async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await process(update, context, *result)
 
 
+def confirmation(d):
+    note = d["note"]
+    uid = d["id"]
+    text = d["summary"]
+    rows = []
+    if d["ready"]:
+        text += "\n\n" + ("Текст под листом:\n" + note if note else "Без дополнительного текста")
+        rows.append([InlineKeyboardButton("✏️ Изменить текст" if note else "✏️ Добавить текст",
+                                          callback_data=f"note:{uid}")])
+        if note:
+            rows[-1].append(InlineKeyboardButton("Убрать текст", callback_data=f"clear:{uid}"))
+        rows.append([InlineKeyboardButton("✅ Отправить" if note else "✅ Отправить без текста",
+                                          callback_data=f"go:{uid}")])
+    rows.append([InlineKeyboardButton("Назад" if d["single"] else "Отмена", callback_data=f"cancel:{uid}")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def handle_note(msg, context, text):
+    reply = msg.reply_to_message
+    if not reply or reply.from_user is None or reply.from_user.id != context.bot.id:
+        return False
+    if not (reply.text or "").startswith("Текст к расчётному листу"):
+        return False
+    drafts = context.user_data.get("drafts", {})
+    d = next((v for v in drafts.values() if v["chat"] == msg.chat_id
+              and v.get("prompt") == reply.message_id), None)
+    if not d:
+        await msg.reply_text("Этот запрос устарел. Нажми «Добавить текст» в нужной рассылке.")
+        return True
+    if not text or len(text.encode("utf-16-le")) // 2 > d["limit"]:
+        prompt = await msg.reply_text(f"Текст к расчётному листу. Пришли от 1 до {d['limit']} знаков в ответ.",
+                                      reply_markup=ForceReply())
+        d["prompt"] = prompt.message_id
+        return True
+    preview, kb = confirmation(dict(d, note=text))
+    # Убираем кнопки у предыдущей версии перед показом нового текста.
+    await context.bot.edit_message_reply_markup(chat_id=d["chat"], message_id=d["message"], reply_markup=None)
+    sent = await msg.reply_text(preview, reply_markup=kb)
+    d.update(note=text, message=sent.message_id, prompt=None)
+    return True
+
+
+async def draft_action(q, context, action, uid):
+    drafts = context.user_data.get("drafts", {})
+    d = drafts.get(uid)
+    if not d or (d["chat"], d["message"]) != (q.message.chat_id, q.message.message_id):
+        return await q.answer("Подтверждение устарело. Выбери получателей заново.", show_alert=True)
+    single = d["single"]
+    bid = d["bid"]
+    items = context.bot_data["batches"][bid]["items"]
+    if action == "note":
+        await q.answer()
+        prompt = await q.message.reply_text(
+            f"Текст к расчётному листу. Ответь на это сообщение (до {d['limit']} знаков).\n"
+            + d["summary"].split("\n")[0] + "\nПеред отправкой покажу текст для проверки.",
+            reply_markup=ForceReply())
+        d["prompt"] = prompt.message_id
+        return
+    if action == "clear":
+        await q.answer()
+        preview, kb = confirmation(dict(d, note=""))
+        await q.message.edit_text(preview, reply_markup=kb)
+        d.update(note="", prompt=None)
+        return
+    if action == "cancel":
+        await q.answer("Отменено")
+        drafts.pop(uid)
+        if single:
+            return await q.message.edit_text("Кому отправить?", reply_markup=people_kb(bid, items))
+        return await q.message.edit_reply_markup(None)
+
+    if not d["ready"] or any(staff.chat_for(name) != chat for name, _, _, chat in d["ready"]):
+        return await q.answer("Получатели изменились. Выбери их заново.", show_alert=True)
+    await q.answer("Отправляю…")
+    drafts.pop(uid)
+    await q.message.edit_reply_markup(None)
+    ok, fail = [], []
+    for name, file_id, per, chat in d["ready"]:
+        try:
+            await send_payslip(context.bot, chat, file_id, per, d["note"])
+            ok.append(name)
+        except Exception as e:
+            log.warning("Не отправилось %s: %s", name, e)
+            fail.append(name)
+        await asyncio.sleep(0.1)
+    if single:
+        text = f"📨 Отправлено: {ok[0]}" if ok else f"Не удалось отправить {fail[0]}"
+        return await q.message.edit_text(text + "\n\nКому ещё?", reply_markup=people_kb(bid, items))
+    text = f"📨 Отправлено{d['where']}: {len(ok)}"
+    if fail:
+        text += "\nНе удалось (возможно, заблокировали бота): " + ", ".join(fail)
+    if d["missing"]:
+        text += "\nНе отправлено (нет в базе): " + ", ".join(d["missing"])
+    await q.message.reply_text(text)
+
+
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin(update):
@@ -294,81 +397,52 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     action, _, bid = q.data.partition(":")
     if action.startswith("s"):
         return await on_staff_button(q, context, action, bid)
+    if action in ("note", "clear", "cancel", "go"):
+        return await draft_action(q, context, action, bid)
     bid, _, scope = bid.partition(":")
     batch = context.bot_data.get("batches", {}).get(bid)
     if not batch:
-        await q.answer("Бот перезапускался — пришли таблицу ещё раз", show_alert=True)
-        return
-    if action in ("one", "p1", "g1"):
-        return await on_one(q, context, action, bid, batch, scope)
-    scope = scope or "all"
-    items = [it for it in batch["items"] if scope == "all" or it[3] == scope]
-    where = "" if scope == "all" else f" ({CITY_NAMES[scope]})"
-    ready = [it for it in items if staff.chat_for(it[0])]
-    missing = [it[0] for it in items if not staff.chat_for(it[0])]
-
-    if action == "ask":
-        await q.answer()
-        text = f"Отправить расчётные листы за {batch['period']}{where}: {len(ready)} чел.?"
-        if missing:
-            text += "\n\nНе получат (нет в списке сотрудников или не нажали /start):\n" + ", ".join(missing)
-        kb = [[InlineKeyboardButton("✅ Да, отправить", callback_data=f"go:{bid}:{scope}"),
-               InlineKeyboardButton("Отмена", callback_data=f"no:{bid}:{scope}")]] if ready else \
-             [[InlineKeyboardButton("Понятно", callback_data=f"no:{bid}:{scope}")]]
-        await q.message.reply_text(text, reply_markup=InlineKeyboardMarkup(kb))
-    elif action == "no":
+        return await q.answer("Бот перезапускался — пришли таблицу ещё раз", show_alert=True)
+    if action == "no":
         await q.answer("Отменено")
-        await q.message.edit_reply_markup(None)
-    elif action == "go":
-        await q.answer("Отправляю…")
-        await q.message.edit_reply_markup(None)
-        ok, fail = [], []
-        for name, file_id, per, _ in ready:
-            try:
-                await send_payslip(context.bot, staff.chat_for(name), file_id, per)
-                ok.append(name)
-            except Exception as e:
-                log.warning("Не отправилось %s: %s", name, e)
-                fail.append(name)
-            await asyncio.sleep(0.1)
-        text = f"\U0001F4E8 Отправлено{where}: {len(ok)}"
-        if fail:
-            text += "\nНе удалось (возможно, заблокировали бота): " + ", ".join(fail)
-        if missing:
-            text += "\nНе отправлено (нет в базе): " + ", ".join(missing)
-        await q.message.reply_text(text)
-
-
-async def on_one(q, context, action, bid, batch, idx):
-    """Отправка листа одному человеку."""
-    items = batch["items"]
+        return await q.message.edit_reply_markup(None)
     if action == "one":
         await q.answer()
-        if q.message.text and q.message.text.startswith(("Отправить лист", "Кому", "\U0001F4E8", "Не удалось")):
-            return await q.message.edit_text("Кому отправить? (⏳ — ещё не нажал /start или нет в списке)",
-                                             reply_markup=people_kb(bid, items))
         return await q.message.reply_text("Кому отправить? (⏳ — ещё не нажал /start или нет в списке)",
-                                          reply_markup=people_kb(bid, items))
-    try:
-        name, file_id, per, _ = items[int(idx)]
-    except (ValueError, IndexError):
-        return await q.answer("Не нашёл", show_alert=True)
-    chat = staff.chat_for(name)
-    if not chat:
-        return await q.answer(f"{name} ещё не нажал(а) /start или нет в списке сотрудников", show_alert=True)
-    if action == "p1":
-        await q.answer()
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Отправить", callback_data=f"g1:{bid}:{idx}"),
-                                    InlineKeyboardButton("Назад", callback_data=f"one:{bid}")]])
-        return await q.message.edit_text(f"Отправить лист за {per}: {name}?", reply_markup=kb)
-    await q.answer("Отправляю…")
-    try:
-        await send_payslip(context.bot, chat, file_id, per)
-        text = f"\U0001F4E8 Отправлено: {name}"
-    except Exception as e:
-        log.warning("Не отправилось %s: %s", name, e)
-        text = f"Не удалось отправить {name} (возможно, заблокировал(а) бота)"
-    await q.message.edit_text(text + "\n\nКому ещё?", reply_markup=people_kb(bid, items))
+                                          reply_markup=people_kb(bid, batch["items"]))
+    single = action == "p1"
+    if single and scope.isdigit() and int(scope) < len(batch["items"]):
+        items = [batch["items"][int(scope)]]
+        where = ""
+    elif action == "ask" and (scope == "all" or scope in CITY_NAMES):
+        items = [it for it in batch["items"] if scope == "all" or it[3] == scope]
+        where = "" if scope == "all" else f" ({CITY_NAMES[scope]})"
+    else:
+        return await q.answer("Выбери получателей заново", show_alert=True)
+    ready, missing = [], []
+    for name, file_id, per, _ in items:
+        chat = staff.chat_for(name)
+        if chat:
+            ready.append((name, file_id, per, chat))
+        else:
+            missing.append(name)
+    if single and missing:
+        return await q.answer(f"{missing[0]} ещё не нажал(а) /start или нет в списке сотрудников", show_alert=True)
+    await q.answer()
+    summary = (f"Отправить лист за {items[0][2]}: {items[0][0]}?" if single else
+               f"Отправить расчётные листы за {batch['period']}{where}: {len(ready)} чел.?")
+    if missing:
+        summary += "\n\nНе получат (нет в списке сотрудников или не нажали /start):\n" + ", ".join(missing)
+    uid = uuid.uuid4().hex
+    limit = min((1024 - len(payslip_caption(per).encode("utf-16-le")) // 2 - 2
+                 for _, _, per, _ in ready), default=0)
+    d = dict(id=uid, bid=bid, single=single, summary=summary, where=where, ready=ready,
+             missing=missing, note="", limit=limit, chat=q.message.chat_id)
+    preview, kb = confirmation(d)
+    send = q.message.edit_text if single else q.message.reply_text
+    sent = await send(preview, reply_markup=kb)
+    d["message"] = sent.message_id
+    context.user_data.setdefault("drafts", {})[uid] = d
 
 
 async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
